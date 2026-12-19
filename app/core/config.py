@@ -4,6 +4,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 
+@lru_cache
 class Settings(BaseSettings):
     app_name:str = "Enterprise IT support rag copilot"
     app_env: str = "development"
@@ -12,7 +13,7 @@ class Settings(BaseSettings):
     pinecone_api_key: str = ""
     pinecone_index_name:str = ""
     pinecone_namespace:str = ""
-    embedding_model:str = "text-embedding-3-small"
+    embedding_model:str = "sentence-transformers/all-MiniLM-L6-v2"
     openai_model:str = "gpt-4"
     top_k: int = 4
     max_retries: int = 1

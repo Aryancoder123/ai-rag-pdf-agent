@@ -4,7 +4,7 @@ folders = [
     "app/core",
     "app/api",
     "app/rag",
-    "app/services"
+    "app/services",
     "data",
     "templates",
     "static",

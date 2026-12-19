@@ -1,7 +1,8 @@
-from app.core.config import get_settings
+from app.services.ingestion import load_files, chunk_documents
+from pathlib import Path
+from app.rag.vectorstore import add_documents
 
-settings = get_settings()
+raw_docs = load_files(Path("data/company_it_handbook.md"))
+chunk_docs = chunk_documents(raw_docs)
 
-print(f"App name: {settings.app_name}")
-print(f"App Environment: {settings.app_env}")
-print(f"OpenAI API Key: {settings.openai_api_key}")
+add_documents(chunk_docs)
