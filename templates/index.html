@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>{{ app_name }}</title>
   <link rel="stylesheet" href="/static/css/style.css" />
+  <link rel="stylesheet" href="/static/css/markdown.css" />
 </head>
 <body>
   <div class="shell">
@@ -55,6 +56,7 @@
         </div>
         <form id="chatForm" class="composer">
           <textarea id="question" rows="2" placeholder="Ask an IT support question..." required></textarea>
+          <button type="button" id="stopButton" class="secondary-btn hidden">Stop</button>
           <button type="submit" class="send-btn">Ask Agent</button>
         </form>
       </section>

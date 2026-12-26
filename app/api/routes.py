@@ -1,12 +1,17 @@
+import asyncio
+import json
+import logging
 from pathlib import Path
-from fastapi import APIRouter, UploadFile, File, HTTPException, Header
+from fastapi import APIRouter, UploadFile, File, HTTPException, Header, Request
 from pydantic import BaseModel, Field
+from fastapi.responses import StreamingResponse
 from app.core.config import get_settings
-from app.rag.workflow import ask
+from app.rag.workflow import ask, ask_stream
 from app.rag.vectorstore import add_documents 
 from app.services.ingestion import load_files, chunk_documents, SUPPORTED
 from app.services.audit import write_audit
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api")
 settings = get_settings()
 
@@ -36,6 +41,47 @@ def chat(payload: ChatRequest):
 
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@router.post("/chat/stream")
+async def chat_stream(payload: ChatRequest, request: Request):
+    async def event_generator():
+        try:
+            async for event in ask_stream(payload.question):
+                if await request.is_disconnected():
+                    return
+
+                if event["event"] == "done":
+                    data = event["data"]
+                    await asyncio.to_thread(
+                        write_audit,
+                        payload.question,
+                        data["source_used"],
+                        data.get("trace", []),
+                    )
+
+                yield (
+                    f"event: {event['event']}\n"
+                    f"data: {json.dumps(event['data'], ensure_ascii=False)}\n\n"
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Streaming chat request failed")
+            if not await request.is_disconnected():
+                yield (
+                    "event: error\n"
+                    'data: {"message": "Something went wrong while generating the answer."}\n\n'
+                )
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 

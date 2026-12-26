@@ -1,8 +1,10 @@
 import logging
-from typing import Literal
+from collections.abc import AsyncIterator
+from typing import Any, Literal
 from langchain_openai import ChatOpenAI
 from langchain_groq import ChatGroq
 from langchain_tavily import TavilySearch
+from langgraph.config import get_stream_writer
 from langgraph.graph import StateGraph, START, END
 from app.core.config import get_settings
 from app.rag.state import AgentState, RouteDecision, EvidenceGrade
@@ -22,6 +24,7 @@ def llm():
         _llm = ChatGroq(
             model=settings.groq_model,
             temperature=0,
+            streaming=True,
             api_key=settings.groq_api_key,
         )
     return _llm
@@ -43,7 +46,11 @@ def web_search_tool():
 def add_trace(state: AgentState, message: str):
     return [*state.get("trace", []), message]
 
+def report_status(stage: str, message: str) -> None:
+    get_stream_writer()({"stage": stage, "message": message})
+
 def route_question(state: AgentState):
+    report_status("routing", "Understanding your question...")
     router = llm().with_structured_output(RouteDecision, method="json_mode")
     decision = router.invoke(f"""
 You route messages for an enterprise IT support assistant.
@@ -59,10 +66,12 @@ def route_after_router(state: AgentState) -> Literal["retrieve_kb", "direct_answ
     return "retrieve_kb" if state["source_used"] == "kb" else "direct_answer"
 
 def retrieve_kb(state: AgentState):
+    report_status("retrieval", "Searching the knowledge base...")
     docs = get_retriever().invoke(state["current_query"])
     return {"kb_docs": docs, "trace": add_trace(state, f"Private KB retrieval → {len(docs)} chunks")}
 
 def grade_kb(state: AgentState):
+    report_status("grading", "Checking the knowledge-base evidence...")
     grader = llm().with_structured_output(EvidenceGrade, method="json_mode")
     context = "\n\n".join(f"Source: {d.metadata.get('source','unknown')}\n{d.page_content}" for d in state["kb_docs"])
     grade = grader.invoke(f"""
@@ -78,6 +87,7 @@ def after_kb(state: AgentState) -> Literal["generate_from_kb", "search_web"]:
     return "generate_from_kb" if state["kb_grade"] == "good" else "search_web"
 
 def search_web(state: AgentState):
+    report_status("web_search", "Searching the web for additional evidence...")
     result = web_search_tool().invoke({"query": state["current_query"]})
     lines, citations = [], []
     if isinstance(result, dict):
@@ -97,6 +107,7 @@ def search_web(state: AgentState):
     }
 
 def grade_web(state: AgentState):
+    report_status("grading", "Checking the web evidence...")
     grader = llm().with_structured_output(EvidenceGrade, method="json_mode")
     grade = grader.invoke(f"""
 Question: {state['question']}
@@ -114,6 +125,7 @@ def after_web(state: AgentState) -> Literal["generate_from_web", "rewrite_query"
     return "insufficient"
 
 def rewrite_query(state: AgentState):
+    report_status("rewriting", "Refining the search...")
     rewritten = llm().invoke(f"""
 Rewrite this IT support question for better private knowledge retrieval and vendor web search.
 Preserve intent, add useful technical keywords, do not answer, return only the query.
@@ -126,11 +138,13 @@ Question: {state['question']}
     }
 
 def generate_from_kb(state: AgentState):
+    report_status("generation", "Writing an answer from the company knowledge base...")
     context = "\n\n".join(f"[Source: {d.metadata.get('source','unknown')}]\n{d.page_content}" for d in state["kb_docs"])
     answer = llm().invoke(f"""
 You are an enterprise IT support copilot. Answer ONLY from the private company KB below.
 Be concise, actionable, and safe. If steps are present, present them clearly.
 Do not invent policy details. Mention that the answer is based on the company's private knowledge base.
+Format with clean Markdown when useful: concise headings, lists for steps, inline code for settings or commands, and fenced blocks for multiline code. Avoid unnecessary headings.
 Question: {state['question']}\n\nPrivate KB:\n{context}
 """).content
     citations = []
@@ -143,18 +157,24 @@ Question: {state['question']}\n\nPrivate KB:\n{context}
     return {"answer": answer, "source_used": "private_kb", "citations": citations, "trace": add_trace(state, "Answer generation → PRIVATE KB")}
 
 def generate_from_web(state: AgentState):
+    report_status("generation", "Writing an answer from external evidence...")
     answer = llm().invoke(f"""
 You are an enterprise IT support copilot. The private company KB was insufficient.
 Answer ONLY from the web evidence below. Clearly say this is external web information and may need IT validation before changing company-managed systems.
+Format with clean Markdown when useful: concise headings, lists for steps, inline code for settings or commands, and fenced blocks for multiline code. Avoid unnecessary headings.
 Question: {state['question']}\n\nWeb evidence:\n{state['web_results']}
 """).content
     return {"answer": answer, "source_used": "web_search", "trace": add_trace(state, "Answer generation → WEB SEARCH")}
 
 def direct_answer(state: AgentState):
-    answer = llm().invoke(f"Respond briefly and naturally to: {state['question']}").content
+    report_status("generation", "Writing your answer...")
+    answer = llm().invoke(
+        f"Respond briefly and naturally. Use Markdown only when it improves readability.\nMessage: {state['question']}"
+    ).content
     return {"answer": answer, "source_used": "direct", "trace": add_trace(state, "Direct response → no retrieval")}
 
 def insufficient(state: AgentState):
+    report_status("generation", "Preparing an evidence-limited response...")
     return {
         "answer": "I couldn't find enough reliable evidence in the company knowledge base or external search to answer confidently. Please contact the IT help desk or provide more details.",
         "source_used": "insufficient_evidence",
@@ -198,8 +218,8 @@ def build_graph():
 
 agent_graph = build_graph()
 
-def ask(question: str):
-    initial: AgentState = {
+def get_initial_state(question: str) -> AgentState:
+    return {
         "question": question,
         "current_query": question,
         "kb_docs": [],
@@ -212,4 +232,72 @@ def ask(question: str):
         "trace": [],
         "citations": [],
     }
-    return agent_graph.invoke(initial)
+
+def ask(question: str):
+    return agent_graph.invoke(get_initial_state(question))
+
+def extract_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+
+    parts = []
+    for block in content:
+        if isinstance(block, str):
+            parts.append(block)
+        elif isinstance(block, dict):
+            text = block.get("text")
+            if isinstance(text, str) and block.get("type", "text") == "text":
+                parts.append(text)
+    return "".join(parts)
+
+async def ask_stream(question: str) -> AsyncIterator[dict[str, Any]]:
+    final_state: AgentState | None = None
+    streamed_answer = False
+    stream = agent_graph.astream(
+        get_initial_state(question),
+        stream_mode=["messages", "values", "custom"],
+        version="v2",
+    )
+
+    try:
+        async for part in stream:
+            if not isinstance(part, dict):
+                continue
+
+            stream_type = part.get("type")
+            data = part.get("data")
+
+            if stream_type == "custom" and isinstance(data, dict):
+                stage, message = data.get("stage"), data.get("message")
+                if isinstance(stage, str) and isinstance(message, str):
+                    yield {"event": "status", "data": {"stage": stage, "message": message}}
+            elif stream_type == "messages" and isinstance(data, tuple) and len(data) == 2:
+                message_chunk, metadata = data
+                node_name = metadata.get("langgraph_node") if isinstance(metadata, dict) else None
+                if node_name in {"generate_from_kb", "generate_from_web", "direct_answer"}:
+                    text = extract_text(getattr(message_chunk, "content", None))
+                    if text:
+                        streamed_answer = True
+                        yield {"event": "token", "data": {"text": text}}
+            elif stream_type == "values" and isinstance(data, dict):
+                final_state = data
+    finally:
+        await stream.aclose()
+
+    if final_state is None:
+        raise RuntimeError("LangGraph completed without returning its final state")
+
+    if not streamed_answer and final_state.get("answer"):
+        yield {"event": "token", "data": {"text": final_state["answer"]}}
+
+    yield {
+        "event": "done",
+        "data": {
+            "source_used": final_state.get("source_used", ""),
+            "trace": final_state.get("trace", []),
+            "citations": final_state.get("citations", []),
+            "rewritten_query": final_state.get("current_query", question),
+        },
+    }

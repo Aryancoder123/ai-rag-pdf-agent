@@ -8,7 +8,12 @@ __pycache__
 *.pyd
 venv
 .venv
+.venv*/
 env
 .pytest_cache
 tests
+data/audit.db
+data/audit.db-*
+data/uploads/
+uploads/
 *.log
